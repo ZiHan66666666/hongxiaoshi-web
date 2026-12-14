@@ -362,6 +362,44 @@
     if (t) t.remove();
   }
 
+  // 单次发送尝试：成功返回 {ok:true, data}；业务错误返回 {ok:false, detail}；网络错误返回 {ok:false, detail:null}
+  async function trySendOnce(text) {
+    const controller = new AbortController();
+    const timeout = setTimeout(function () { controller.abort(); }, 60000); // 60s 超时，快速感知失败
+    try {
+      const resp = await fetch(API, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          session_id: sessionId,
+          message: text.trim(),
+          history: history
+        }),
+        signal: controller.signal
+      });
+      const tryData = await resp.json().catch(function () { return null; });
+      clearTimeout(timeout);
+      if (resp.ok && tryData && tryData.reply) return { ok: true, data: tryData };
+      if (tryData && tryData.detail) {
+        const detailMsg = (typeof tryData.detail === 'string' ? tryData.detail : (tryData.detail.error_message || null));
+        return { ok: false, detail: detailMsg };
+      }
+      return { ok: false, detail: null };
+    } catch (err) {
+      clearTimeout(timeout);
+      // 网络波动/超时/连接失败：detail 为 null，进入排队重试
+      return { ok: false, detail: null };
+    }
+  }
+
+  function renderAnswer(text, answer) {
+    history.push({ role: 'user', content: text.trim() });
+    history.push({ role: 'assistant', content: answer });
+    if (history.length > 40) history = history.slice(-40);
+    removeTyping();
+    appendMsg('bot', answer);
+  }
+
   async function send(text) {
     if (!text.trim()) return;
     // 用户提问后：隐藏初始欢迎页，切入聊天界面
@@ -369,57 +407,79 @@
     appendMsg('user', text.trim());
     input.value = '';
     sendBtn.disabled = true;
+
+    // 第一轮：快速重试 3 次（覆盖瞬时抖动/几十秒重启窗口内的瞬断）
     addTyping();
-    // 请求超时：110 秒（覆盖冷启动与知识库检索耗时，避免误判“无法连接”）
-    const TIMEOUT_MS = 110000;
-    // 最多自动重试 2 次
-    const MAX_ATTEMPTS = 3;
-    let data = null;
-    let finalMsg = '服务暂时不可用，请稍后再试。';
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      const controller = new AbortController();
-      const timeout = setTimeout(function () { controller.abort(); }, TIMEOUT_MS);
-      try {
-        const resp = await fetch(API, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            session_id: sessionId,
-            message: text.trim(),
-            history: history
-          }),
-          signal: controller.signal
-        });
-        const tryData = await resp.json().catch(function () { return null; });
-        clearTimeout(timeout);
-        if (resp.ok && tryData && tryData.reply) {
-          const answer = tryData.reply;
-          history.push({ role: 'user', content: text.trim() });
-          history.push({ role: 'assistant', content: answer });
-          if (history.length > 40) history = history.slice(-40);
-          removeTyping();
-          appendMsg('bot', answer);
-          sendBtn.disabled = false;
-          input.focus();
-          return;
-        }
-        if (tryData && tryData.detail) {
-          finalMsg = (typeof tryData.detail === 'string' ? tryData.detail : (tryData.detail.error_message || finalMsg));
-        }
-      } catch (err) {
-        clearTimeout(timeout);
-        // 网络波动/超时：继续重试
+    let lastDetail = null;
+    let needQueue = false;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const res = await trySendOnce(text);
+      if (res.ok) {
+        renderAnswer(text, res.data.reply);
+        sendBtn.disabled = false;
+        input.focus();
+        return;
       }
-      // 简短等待后重试（最后一次不再等待）
-      if (attempt < MAX_ATTEMPTS) {
+      if (res.detail) {
+        // 明确业务错误（如限流 429、超长 400）：直接提示，不进入排队
+        lastDetail = res.detail;
+        break;
+      }
+      if (attempt < 3) {
         removeTyping();
         addTyping();
-        await new Promise(function (resolve) { setTimeout(resolve, 1200); });
+        await new Promise(function (resolve) { setTimeout(resolve, 1500); });
       }
     }
-    // 多次尝试仍失败：给出友好提示
-    removeTyping();
-    appendMsg('bot', '⚠️ ' + finalMsg + ' 如持续无法访问，请稍后刷新页面再试。');
+    if (lastDetail) {
+      removeTyping();
+      appendMsg('bot', '⚠️ ' + lastDetail + ' 请稍后再试。');
+      sendBtn.disabled = false;
+      input.focus();
+      return;
+    }
+    needQueue = true;
+
+    // 第二轮：排队自动重发（服务若在重启窗口内，恢复后自动补答，用户无需操作）
+    if (needQueue) {
+      removeTyping();
+      const waitBubble = appendMsg('bot', '⏳ 服务正在恢复中，红小狮已记住你的问题，将在恢复后自动为你解答，无需刷新页面……');
+      const DEADLINE_MS = 5 * 60 * 1000; // 最多等待 5 分钟
+      const startAt = Date.now();
+      while (Date.now() - startAt < DEADLINE_MS) {
+        // 探测服务健康
+        let healthy = false;
+        try {
+          const r = await fetch('https://hongxiaoshi.cn/health', { method: 'GET' });
+          healthy = r.ok;
+        } catch (e) { healthy = false; }
+        if (healthy) {
+          // 服务已恢复：自动重新发送之前的提问
+          addTyping();
+          const res = await trySendOnce(text);
+          removeTyping();
+          if (res.ok) {
+            if (waitBubble.parentNode) waitBubble.remove();
+            renderAnswer(text, res.data.reply);
+            sendBtn.disabled = false;
+            input.focus();
+            return;
+          }
+          if (res.detail) {
+            if (waitBubble.parentNode) waitBubble.remove();
+            appendMsg('bot', '⚠️ ' + res.detail + ' 请稍后再试。');
+            sendBtn.disabled = false;
+            input.focus();
+            return;
+          }
+          // 服务恢复但请求仍异常（极少数情况）：继续等待下一轮
+        }
+        await new Promise(function (resolve) { setTimeout(resolve, 5000); });
+      }
+      // 等待超时仍未恢复：给出最终友好提示
+      if (waitBubble.parentNode) waitBubble.remove();
+      appendMsg('bot', '⚠️ 服务暂时不可用，请稍后再试。如持续无法访问，请稍后刷新页面再试。');
+    }
     sendBtn.disabled = false;
     input.focus();
   }
@@ -465,32 +525,31 @@
   // 默认未提问时：仅展示小狮子欢迎页（不自动发送消息）
   // 用户输入问题或点击快捷提问后，自动隐藏欢迎页并进入聊天界面
 
-  // 服务健康自动检测：页面加载时探测 /health，未就绪时给出提示并自动重连
+  // 服务健康自动检测：页面加载时探测 /health
+  // 设计目标：一旦后端进入重启窗口，前端持续轮询直至恢复，恢复后自动恢复正常状态
   (function checkHealth() {
-    var tries = 0;
-    function probe() {
+    var tip = document.querySelector('.chat-tipbar');
+    var DEFAULT_TIP = tip ? tip.innerHTML : '';
+    // LOW_FREQ：正常态低频巡检（30s 一次，预防后端再次抖动）
+    // HIGH_FREQ：服务异常态高频轮询（5s 一次，直至恢复）
+    function probe(highFreq) {
       fetch('https://hongxiaoshi.cn/health', { method: 'GET' }).then(function (r) {
         if (r.ok) {
-          // 服务已就绪：恢复正常提示
-          var tip = document.querySelector('.chat-tipbar');
-          if (tip) tip.style.opacity = '1';
+          // 服务已就绪：恢复默认提示文案（之前可能被改成“连接中”）
+          if (tip && DEFAULT_TIP && tip.innerHTML !== DEFAULT_TIP) {
+            tip.innerHTML = DEFAULT_TIP;
+          }
+          setTimeout(function () { probe(false); }, 30000); // 正常态 30s 巡检
           return;
         }
         throw new Error('not ready');
       }).catch(function () {
-        tries += 1;
-        // 最多轮询 12 次（约 1 分钟），期间提示服务连接中
-        if (tries <= 12) {
-          var tip = document.querySelector('.chat-tipbar');
-          if (tip) tip.innerText = '⏳ 正在连接智能体服务，请稍候……（页面会自动重试）';
-          setTimeout(probe, 5000);
-        } else {
-          var tip2 = document.querySelector('.chat-tipbar');
-          if (tip2) tip2.innerText = '⚠️ 服务暂时不可用，请稍后刷新页面重试。';
-        }
+        // 服务未就绪：持续提示连接中，并高频轮询直到恢复（不设次数上限）
+        if (tip) tip.innerHTML = '⏳ 正在连接智能体服务，请稍候……（页面会自动重试）';
+        setTimeout(function () { probe(true); }, 5000); // 异常态 5s 高频轮询
       });
     }
-    probe();
+    probe(false);
   })();
 })();
 </script>
