@@ -365,7 +365,7 @@
   // 单次发送尝试：成功返回 {ok:true, data}；业务错误返回 {ok:false, detail}；网络错误返回 {ok:false, detail:null}
   async function trySendOnce(text) {
     const controller = new AbortController();
-    const timeout = setTimeout(function () { controller.abort(); }, 60000); // 60s 超时，快速感知失败
+    const timeout = setTimeout(function () { controller.abort(); }, 95000); // 95s 超时：覆盖 LLM 生成+检索的慢问答（正常 20~40s），避免误杀
     try {
       const resp = await fetch(API, {
         method: 'POST',
