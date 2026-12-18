@@ -443,7 +443,7 @@
     // 第二轮：排队自动重发（服务若在重启窗口内，恢复后自动补答，用户无需操作）
     if (needQueue) {
       removeTyping();
-      const waitBubble = appendMsg('bot', '⏳ 服务正在恢复中，红小狮已记住你的问题，将在恢复后自动为你解答，无需刷新页面……');
+      const waitBubble = appendMsg('bot', '🔄 服务正在自动恢复中（约 1 分钟），红小狮已记住你的问题，恢复后将自动为你解答，无需刷新页面……');
       const DEADLINE_MS = 5 * 60 * 1000; // 最多等待 5 分钟
       const startAt = Date.now();
       while (Date.now() - startAt < DEADLINE_MS) {
@@ -544,8 +544,8 @@
         }
         throw new Error('not ready');
       }).catch(function () {
-        // 服务未就绪：持续提示连接中，并高频轮询直到恢复（不设次数上限）
-        if (tip) tip.innerHTML = '⏳ 正在连接智能体服务，请稍候……（页面会自动重试）';
+        // 服务未就绪（多为后端重启窗口，通常 1 分钟内自动恢复）：持续高频轮询直到恢复
+        if (tip) tip.innerHTML = '🔄 服务正在自动恢复中（约 1 分钟），页面恢复后即可正常使用，无需刷新……';
         setTimeout(function () { probe(true); }, 5000); // 异常态 5s 高频轮询
       });
     }
