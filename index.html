@@ -535,6 +535,7 @@
     function probe(highFreq) {
       fetch('https://hongxiaoshi.cn/health', { method: 'GET' }).then(function (r) {
         if (r.ok) {
+          failCount = 0; // 成功一次即清零
           // 服务已就绪：恢复默认提示文案（之前可能被改成“连接中”）
           if (tip && DEFAULT_TIP && tip.innerHTML !== DEFAULT_TIP) {
             tip.innerHTML = DEFAULT_TIP;
@@ -543,12 +544,17 @@
           return;
         }
         throw new Error('not ready');
-      }).catch(function () {
-        // 服务未就绪（多为后端重启窗口，通常 1 分钟内自动恢复）：持续高频轮询直到恢复
-        if (tip) tip.innerHTML = '🔄 服务正在自动恢复中（约 1 分钟），页面恢复后即可正常使用，无需刷新……';
+      }).catch(function (err) {
+        // 连续 2 次失败才判定服务异常（避免单次边缘链路抖动/偶发超时误报），
+        // 之后持续高频轮询直到恢复，恢复后自动恢复正常状态
+        failCount += 1;
+        if (failCount >= 2) {
+          if (tip) tip.innerHTML = '🔄 服务正在自动恢复中（约 1 分钟），页面恢复后即可正常使用，无需刷新……';
+        }
         setTimeout(function () { probe(true); }, 5000); // 异常态 5s 高频轮询
       });
     }
+    var failCount = 0;
     probe(false);
   })();
 })();
